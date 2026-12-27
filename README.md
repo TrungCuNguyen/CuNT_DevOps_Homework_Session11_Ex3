@@ -1,13 +1,19 @@
-# Bài tập DevOps: Cấu hình Nginx Reverse Proxy cho React Frontend
+# Bài tập DevOps: Cấu hình Nginx Reverse Proxy cho Frontend & Backend API Gateway
 
 ## 1. Tình huống nghiệp vụ
-Ứng dụng E-commerce Frontend (React) đang chạy ở Port `3000` trên VPS. Người dùng cần truy cập trực tiếp qua `http://domain.com` (mặc định Port `80`) thay vì phải gõ `http://domain.com:3000`.
+Hệ thống E-commerce hiện tại có:
+- **Frontend (React)** chạy ở `localhost:3000`
+- **Backend API Gateway** chạy ở `localhost:8080`
+
+Cần cấu hình Nginx để phục vụ cả 2 dịch vụ trên cùng một domain (Port `80`):
+- Mọi request bắt đầu bằng `/api/` trỏ tới `http://localhost:8080`.
+- Các request còn lại (`/`, `/about`, `/products`, ...) trỏ tới `http://localhost:3000`.
 
 ---
 
 ## 2. File cấu hình Nginx (`/etc/nginx/sites-available/default`)
 
-File cấu hình chuẩn được lưu tại [nginx/default](nginx/default):
+File cấu hình chuẩn với 2 block `location` được lưu tại [nginx/default](nginx/default):
 
 ```nginx
 server {
@@ -16,6 +22,19 @@ server {
 
     server_name domain.com _;
 
+    # 1. Request bắt đầu bằng /api/ -> Backend API Gateway (port 8080)
+    location /api/ {
+        proxy_pass http://localhost:8080;
+
+        proxy_http_version 1.1;
+
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # 2. Các request còn lại -> Frontend (port 3000)
     location / {
         proxy_pass http://localhost:3000;
 
@@ -34,47 +53,44 @@ server {
 ```
 
 ### Các bước áp dụng trên VPS (Ubuntu/Debian)
-1. Copy hoặc chỉnh sửa file `/etc/nginx/sites-available/default`.
+1. Copy hoặc cập nhật file `/etc/nginx/sites-available/default`.
 2. Kiểm tra cú pháp cấu hình Nginx:
    ```bash
    sudo nginx -t
    ```
-3. Reload lại Nginx để áp dụng cấu hình mới:
+3. Reload lại Nginx để áp dụng cấu hình:
    ```bash
    sudo systemctl reload nginx
    ```
 
 ---
 
-## 3. Giải thích ý nghĩa của chỉ thị `proxy_pass`
+## 3. Giải thích các Header và câu hỏi bẫy về `X-Forwarded-For`
 
-- **`proxy_pass http://localhost:3000;`** là chỉ thị cốt lõi biến Nginx thành một **Reverse Proxy** (Proxy ngược).
-- Khi người dùng gửi HTTP request tới cổng `80` (`http://domain.com`), Nginx không tự xử lý hoặc tìm file tĩnh trực tiếp mà **chuyển tiếp (forward)** toàn bộ request đó tới ứng dụng đang lắng nghe ở `http://localhost:3000` (React app).
-- Sau khi ứng dụng ở cổng `3000` xử lý và trả về response, Nginx nhận kết quả đó và gửi ngược lại cho trình duyệt của người dùng. Nhờ vậy, cổng `3000` được ẩn đi phía sau Nginx, người dùng chỉ cần truy cập cổng `80` mặc định.
+### Ý nghĩa các Header khi proxy tới Backend:
+- `Host $host`: Giữ nguyên tên miền gốc mà client gửi lên (thay vì bị đổi thành `localhost:8080`), giúp Backend xử lý đúng virtual host, cookie hoặc tạo link callback chính xác.
+- `X-Real-IP $remote_addr`: Truyền địa chỉ IP trực tiếp của client kết nối vào Nginx.
+- `X-Forwarded-Proto $scheme`: Cho Backend biết client ban đầu kết nối bằng `http` hay `https`.
 
-**Ý nghĩa các header đi kèm:**
-- `Host $host`: Giữ nguyên tên miền gốc mà client gọi.
-- `X-Real-IP`, `X-Forwarded-For`, `X-Forwarded-Proto`: Truyền địa chỉ IP thật của người dùng và giao thức (`http`/`https`) xuống ứng dụng phía sau.
-- `Upgrade`, `Connection`: Hỗ trợ nâng cấp kết nối lên WebSocket (rất hữu ích cho React Hot Module Replacement khi dev hoặc các tính năng real-time).
+### Bẫy: Tại sao phải truyền Header `X-Forwarded-For`? Nếu không truyền, Backend sẽ thấy IP của ai?
+👉 **Nếu không truyền `X-Forwarded-For` (hoặc `X-Real-IP`), Backend sẽ chỉ nhìn thấy IP của Nginx (`127.0.0.1`)** chứ không thấy IP thật của người dùng (Client).
+
+**Giải thích:**
+- Trong kiến trúc Reverse Proxy, người dùng kết nối TCP tới Nginx (cổng `80`), sau đó **chính Nginx** mở một kết nối TCP mới tới Backend (`127.0.0.1:8080`).
+- Do đó, ở tầng kết nối mạng (TCP/IP), địa chỉ nguồn (`remote_addr`) mà Backend nhận được là địa chỉ của máy chạy Nginx (`127.0.0.1` nếu chạy cùng VPS).
+- Chỉ thị `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` giúp đính kèm chuỗi IP thật của client (và các proxy trung gian nếu có) vào HTTP Header gửi xuống Backend.
+- Nhờ có `X-Forwarded-For`, Backend mới có thể ghi log đúng IP người dùng, thực hiện Rate Limiting theo từng IP, chặn IP spam/DDoS, hoặc xác định vị trí địa lý chính xác.
 
 ---
 
-## 4. Câu hỏi bẫy: Nếu ứng dụng React ở port 3000 bị sập, Nginx sẽ trả về lỗi HTTP Code nào?
-
-👉 Nginx sẽ trả về mã lỗi **`502 Bad Gateway`**.
-
-### Giải thích chi tiết:
-- Trong mô hình Reverse Proxy, Nginx đóng vai trò là **Gateway / Proxy** đứng giữa Client và Upstream Server (ứng dụng React tại `localhost:3000`).
-- Khi ứng dụng React ở port `3000` bị sập (không chạy hoặc crash), cổng `3000` không còn tiến trình nào lắng nghe.
-- Lúc này, Nginx vẫn hoạt động bình thường ở cổng `80` và nhận request từ client, nhưng khi thực hiện `proxy_pass` tới `localhost:3000` thì kết nối bị từ chối (`Connection refused`).
-- Vì Nginx không thể nhận được phản hồi hợp lệ từ upstream server nên nó trả về **`502 Bad Gateway`**.
-
-*(Lưu ý phân biệt: Nếu ứng dụng ở port `3000` vẫn sống nhưng xử lý quá lâu vượt quá thời gian chờ `proxy_read_timeout`, Nginx mới trả về **`504 Gateway Timeout`**).*
+## 4. Ghi chú thêm (Bài trước - Bẫy `proxy_pass` khi port 3000 sập)
+- Nếu ứng dụng ở port `3000` (hoặc `8080`) bị sập, Nginx không kết nối được tới upstream (`Connection refused`) và sẽ trả về mã lỗi **`502 Bad Gateway`**.
 
 ---
 
 ## 5. Cấu trúc thư mục
-- [nginx/default](nginx/default): File cấu hình Nginx Reverse Proxy cho `/etc/nginx/sites-available/default`.
-- [app/server.js](app/server.js): Server Node.js tối giản mô phỏng ứng dụng Frontend chạy trên port `3000` để test nhanh.
-- [docker-compose.yml](docker-compose.yml): Cấu hình tham khảo để dựng môi trường test nhanh bằng Docker.
-- [.gitignore](.gitignore): Bỏ qua các file log, `node_modules`, biến môi trường và file hệ thống.
+- [nginx/default](nginx/default): File cấu hình Nginx Reverse Proxy với 2 block `location` (`/api/` và `/`).
+- [app/server.js](app/server.js): Server Node.js tối giản mô phỏng Frontend chạy ở port `3000`.
+- [backend/server.js](backend/server.js): Server Node.js tối giản mô phỏng Backend API Gateway chạy ở port `8080`, in ra các header (`Host`, `X-Real-IP`, `X-Forwarded-For`) và `socketRemoteAddress` để kiểm chứng.
+- [docker-compose.yml](docker-compose.yml): Cấu hình tham khảo dựng nhanh môi trường test bằng Docker.
+- [.gitignore](.gitignore): Loại trừ `node_modules/`, `.env`, file log, build output và file hệ thống/IDE.
