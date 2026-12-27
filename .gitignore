@@ -7,10 +7,14 @@ dist/
 build/
 out/
 
-# Environment variables
+# Environment variables & SSL private keys
 .env
 .env.local
 .env.*.local
+*.pem
+*.key
+*.crt
+*.csr
 
 # Logs
 logs/
